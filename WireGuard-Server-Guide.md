@@ -5,9 +5,9 @@
 
 | Item | Value used in this guide |
 |---|---|
-| Server hostname | `test` |
+| Server hostname | `wireguard` |
 | Public interface | `ens18` |
-| Public IP | `103.7.248.6/28` |
+| Public IP | `103.XX.XXX.6/28` |
 | WireGuard interface | `wg0` |
 | Tunnel subnet | `172.16.1.0/24` |
 | Server tunnel IP | `172.16.1.1/24` |
@@ -42,12 +42,12 @@
 
 ```
   Clients (laptop / phone / MikroTik)                 Server "test"
-  ┌──────────────────────────┐   UDP 51820    ┌──────────────────────────────┐
-  │ wg0  172.16.1.x/32       │ ─────────────► │ ens18  103.7.XXX.6           │
-  │ Endpoint 103.7.XXX.6:51820│  encrypted     │ wg0    172.16.1.1/24        │
-  └──────────────────────────┘                │ wireguard-ui  :5000 (→ nginx)│
-                                              │ NAT: 172.16.1.0/24 → ens18   │
-                                              └──────────────────────────────┘
+  ┌─────────────────────────--─┐   UDP 51820    ┌──────────────────────────────┐
+  │ wg0  172.16.1.x/32         │ ─────────────► │ ens18  103.7.XXX.6           │
+  │ Endpoint 103.XX.XXX.6:51820│  encrypted     │ wg0    172.16.1.1/24         │
+  └────────────────────────--──┘                │ wireguard-ui  :5000 (→ nginx)│
+                                                │ NAT: 172.16.1.0/24 → ens18   │
+                                                └──────────────────────────────┘
 ```
 
 * **WireGuard (kernel)** does the tunnel. **`wg-quick@wg0`** brings the interface up from `/etc/wireguard/wg0.conf`.
@@ -118,7 +118,7 @@ sysctl net.ipv4.ip_forward       # must print = 1
 
 ```bash
 ip route | grep default
-# default via 103.7.248.x dev ens18 ...   → interface is ens18
+# default via 103.xx.xxx.x dev ens18 ...   → interface is ens18
 ```
 
 ### 5.2 Allow ports
@@ -229,7 +229,7 @@ ss -ltnp | grep 5000
 * `WGUI_USERNAME/WGUI_PASSWORD` only seed the first login; afterwards change the password in the UI.
 * Default login if not set: `admin / admin` — change it immediately.
 
-Open: `http://103.7.248.6:5000`
+Open: `http://103.XXX.XXX.XX:5000`
 
 ---
 
