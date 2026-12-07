@@ -43,8 +43,8 @@
 ```
   Clients (laptop / phone / MikroTik)                 Server "test"
   ┌──────────────────────────┐   UDP 51820    ┌──────────────────────────────┐
-  │ wg0  172.16.1.x/32       │ ─────────────► │ ens18  103.7.248.6           │
-  │ Endpoint 103.7.248.6:51820│  encrypted     │ wg0    172.16.1.1/24         │
+  │ wg0  172.16.1.x/32       │ ─────────────► │ ens18  103.7.XXX.6           │
+  │ Endpoint 103.7.XXX.6:51820│  encrypted     │ wg0    172.16.1.1/24        │
   └──────────────────────────┘                │ wireguard-ui  :5000 (→ nginx)│
                                               │ NAT: 172.16.1.0/24 → ens18   │
                                               └──────────────────────────────┘
@@ -57,23 +57,17 @@
 
 ## 2. Base OS preparation
 
-```bash
-# Users
-passwd test
-adduser sumon
-usermod -aG sudo sumon
-
-# Static IP (netplan)
-vim /etc/netplan/50-cloud-init.yaml
-netplan apply
-ping -c3 8.8.8.8
-
 # Updates & timezone
 apt update && apt upgrade -y
 timedatectl set-timezone Asia/Dhaka
 timedatectl
 ```
 
+
+# Static IP (netplan)
+vim /etc/netplan/50-cloud-init.yaml
+netplan apply
+ping -c3 8.8.8.8
 Example netplan (adjust gateway/DNS):
 
 ```yaml
