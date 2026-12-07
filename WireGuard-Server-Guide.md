@@ -206,13 +206,11 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/wireguard-ui
-Environment="BIND_ADDRESS=0.0.0.0:5000"          # change to 127.0.0.1:5000 after HTTPS
-Environment="SESSION_SECRET=<output of openssl rand -hex 32>"
-Environment="WGUI_USERNAME=admin"
-Environment="WGUI_PASSWORD=<strong-password>"
 ExecStart=/opt/wireguard-ui/wireguard-ui
 Restart=always
 RestartSec=10
+Environment="SESSION_SECRET=1616f0c36a9feca39520a450c48012183631e2fdfd929d338d5f2e8d45a7c4e2"
+
 
 [Install]
 WantedBy=multi-user.target
