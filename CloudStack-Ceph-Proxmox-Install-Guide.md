@@ -1,35 +1,37 @@
-# CloudStack + Ceph on 3 Proxmox VMs — Phased Installation Guide (v2)
+# CloudStack + Ceph on 3 Proxmox VMs — Phased Guide (v3, single IP per node)
 
 **Order of work**
-- **Phase 1:** CloudStack Management + MariaDB Galera + KVM Agent — fully installed and working first, using *temporary* NFS storage on csnode1.
+- **Phase 1:** CloudStack Management + MariaDB Galera + KVM Agent — fully installed and working first, on *temporary* NFS storage (csnode1).
 - **Phase 2:** Ceph (RBD primary + CephFS/NFS-Ganesha secondary), then move CloudStack from the temporary NFS to Ceph.
 
 Nodes: csnode1, csnode2, csnode3 (Proxmox VMs). OS: Ubuntu 22.04 LTS. CloudStack 4.20 (LTS). Ceph Squid via cephadm.
+
+**Everything (CloudStack, DB, Ceph, NFS) uses ONE IP per node:**
+`csnode1 = 192.168.102.60`, `csnode2 = 192.168.102.61`, `csnode3 = 192.168.102.62`.
 
 ---
 
 ## 0. Design notes
 
-1. **Nested virtualization:** KVM runs inside Proxmox VMs, so VM CPU type must be `host`. Guest VMs are slower than on bare metal. Lab/PoC only.
-2. **"Virtual router":** Proxmox side = virtio NICs on VLAN-aware bridges (section 1). A VyOS router VM is optional (1.4). CloudStack's own Virtual Router is a system VM created automatically — never installed by hand.
-3. **Bonding in VMs:** use `active-backup` (LACP does not work from a VM to a Linux bridge). Redundancy = nic1/nic2 on bridges mapped to different physical uplinks.
-4. **VIPs by Keepalived only (no HAProxy):** CloudStack/MariaDB listen on 0.0.0.0, so HAProxy cannot bind the same ports on the VIP on the same host.
-5. **All networks (including Ceph VLANs 30/40/50) are configured in Phase 1** so Phase 2 needs no network change.
-6. **Ceph OSD disks are attached to the VMs now but left untouched until Phase 2.** Do not format or mount them.
-7. **Why temporary NFS in Phase 1:** a CloudStack zone needs primary + secondary storage to start. csnode1 serves both over plain NFS until Ceph is ready. It is a single point of failure — temporary by design.
+1. **Nested virtualization:** KVM runs inside Proxmox VMs → VM CPU type must be `host`. Guest VMs are slower than on bare metal. Lab/PoC only.
+2. **Single network, single IP per node.** Ceph public and cluster traffic share the management network (192.168.102.0/24). Consequence: only **2 NICs per VM** are needed (one bond, `bond0`). The old nic3/nic4 (`bond1`) are removed — a second bond cannot carry traffic for a subnet that already lives on `bond0`. Ceph traffic and CloudStack traffic therefore share the same bond; this is fine for a lab.
+3. **"Virtual router":** Proxmox side = virtio NICs on VLAN-aware bridges. CloudStack's own Virtual Router is a system VM created automatically — never installed by hand.
+4. **Bonding in VMs:** `active-backup` (LACP does not work from a VM to a Linux bridge). Redundancy = nic1/nic2 on bridges mapped to different physical uplinks.
+5. **VIPs by Keepalived only (no HAProxy):** CloudStack/MariaDB listen on 0.0.0.0, so HAProxy cannot bind the same ports on the VIP on the same host.
+6. **Ceph OSD disks are attached now but left untouched until Phase 2.**
+7. **Temporary NFS in Phase 1:** a CloudStack zone needs primary + secondary storage to start. csnode1 serves both over plain NFS until Ceph is ready (single point of failure, temporary).
 
 ### IP / VLAN plan
 
 | Item | VLAN | Subnet | csnode1 | csnode2 | csnode3 |
 |---|---|---|---|---|---|
-| Management / API / DB | 10 | 192.168.102.0/24 | .60 | .61 | .62 |
+| Management / API / DB / Ceph / NFS | 10 | 192.168.102.0/24 | .60 | .61 | .62 |
 | Public (VM public / VR / SSVM) | 20 | 192.168.103.0/24 | CloudStack-managed | | |
-| Ceph public | 30 | 192.168.104.0/24 | .60 | .61 | .62 |
-| Storage (reserved) | 40 | 192.168.105.0/24 | .60 | .61 | .62 |
-| Ceph cluster | 50 | 192.168.106.0/24 | .60 | .61 | .62 |
 | Guest VLANs | 1000-1999 | CloudStack-managed | | | |
 
-VIPs: Mgmt/UI/API `192.168.102.50`, DB `192.168.102.51`, NFS-Ganesha secondary (Phase 2) `192.168.102.55`. Gateway for 102.0/24: `192.168.102.1` (change to yours).
+VIPs: Mgmt/UI/API `192.168.102.50`, DB `192.168.102.51`, NFS-Ganesha secondary (Phase 2) `192.168.102.55`.
+Gateway for 102.0/24: `192.168.102.1` (change to yours).
+Ports in use on each node (no clashes): CloudStack 8080/8250/9090, MariaDB 3306/4567, Ceph MON 3300/6789, MGR dashboard 8443, OSD 6800-7300, NFS 2049.
 
 ---
 
@@ -47,7 +49,7 @@ echo "options kvm-intel nested=Y" > /etc/modprobe.d/kvm-intel.conf
 ```
 
 ### 1.2 Bridges (VLAN-aware trunks)
-`/etc/network/interfaces` on each Proxmox host (adapt NIC names):
+Two bridges, each on a different physical uplink. `/etc/network/interfaces` on each Proxmox host (adapt NIC names):
 ```
 auto vmbr1
 iface vmbr1 inet manual
@@ -64,26 +66,8 @@ iface vmbr2 inet manual
     bridge-fd 0
     bridge-vlan-aware yes
     bridge-vids 2-4094
-
-auto vmbr3
-iface vmbr3 inet manual
-    bridge-ports enp66s0f0
-    bridge-stp off
-    bridge-fd 0
-    bridge-vlan-aware yes
-    bridge-vids 2-4094
-    mtu 9000
-
-auto vmbr4
-iface vmbr4 inet manual
-    bridge-ports enp66s0f1
-    bridge-stp off
-    bridge-fd 0
-    bridge-vlan-aware yes
-    bridge-vids 2-4094
-    mtu 9000
 ```
-`ifreload -a`. Physical switch: trunk VLANs 10,20,30,40,50,1000-1999 on all four ports; MTU 9000 on the storage-port pair. With only two uplinks, reuse vmbr1/vmbr2 for nic3/nic4 (MTU 9000 end-to-end then).
+`ifreload -a`. Physical switch: trunk VLANs 10, 20, 1000-1999 on both ports. (If you have only one uplink, use vmbr1 for both NICs; you lose NIC redundancy.)
 
 ### 1.3 Create the 3 VMs
 ```bash
@@ -97,34 +81,17 @@ qm create $VMID --name $NAME --ostype l26 --machine q35 \
   --scsi2 $STORAGE:300,iothread=1,discard=on,ssd=1 \
   --net0 virtio,bridge=vmbr1,firewall=0,queues=8 \
   --net1 virtio,bridge=vmbr2,firewall=0,queues=8 \
-  --net2 virtio,bridge=vmbr3,firewall=0,queues=8,mtu=1 \
-  --net3 virtio,bridge=vmbr4,firewall=0,queues=8,mtu=1 \
   --ide2 local:iso/ubuntu-22.04.5-live-server-amd64.iso,media=cdrom \
   --boot order='ide2;scsi0' --onboot 1 --agent enabled=1
 # csnode1 only: extra disk for temporary NFS (Phase 1 primary + secondary)
 qm set 201 --scsi3 $STORAGE:200,iothread=1,discard=on,ssd=1
 qm start $VMID
 ```
-- `scsi0` = OS. `scsi1`/`scsi2` = future Ceph OSDs (leave raw). `scsi3` (csnode1) = temporary NFS data.
+- `scsi0` = OS. `scsi1`/`scsi2` = future Ceph OSDs (leave raw). `scsi3` (csnode1 only) = temporary NFS data.
 - `firewall=0` is mandatory (MAC filter breaks CloudStack bridged VMs and VRRP).
 - Min sizing: 16 vCPU / 64 GB RAM per VM. Spread the 3 VMs over 3 Proxmox nodes if possible.
 
-Install Ubuntu: hostname `csnodeN`, OpenSSH server.
-
-### 1.4 (Optional) VyOS router VM for inter-VLAN gateway
-Only if no physical L3 device exists. Trunk NIC on vmbr1:
-```
-set interfaces ethernet eth0 vif 10 address 192.168.102.1/24
-set interfaces ethernet eth0 vif 20 address 192.168.103.1/24
-set interfaces ethernet eth0 vif 30 address 192.168.104.1/24
-set interfaces ethernet eth1 address <upstream-IP>/24
-set nat source rule 100 outbound-interface name eth1
-set nat source rule 100 source address 192.168.0.0/16
-set nat source rule 100 translation address masquerade
-set protocols static route 0.0.0.0/0 next-hop <upstream-gw>
-commit; save
-```
-VLAN 40 and 50 stay L2-only.
+Install Ubuntu: hostname `csnodeN`, OpenSSH server. Configure the final static IP via netplan in 2.2 (the installer IP can be temporary DHCP).
 
 ## 2. OS preparation (all 3 VMs)
 
@@ -141,16 +108,13 @@ cat >> /etc/hosts <<'EOF'
 192.168.102.60 csnode1
 192.168.102.61 csnode2
 192.168.102.62 csnode3
-192.168.104.60 csnode1-ceph
-192.168.104.61 csnode2-ceph
-192.168.104.62 csnode3-ceph
 EOF
 chronyc sources
 egrep -c '(vmx|svm)' /proc/cpuinfo ; kvm-ok      # nested KVM check
 ```
 
 ### 2.2 Networking (netplan)
-`ip -br link` shows real names (net0..net3 = ens18..ens21 usually). `/etc/netplan/00-cloudstack.yaml` on csnode1 (change last octet .61/.62 on others):
+`ip -br link` shows real names (net0, net1 = ens18, ens19 usually). `/etc/netplan/00-cloudstack.yaml` on csnode1 (change .60 to .61 / .62 on the others):
 ```yaml
 network:
   version: 2
@@ -158,30 +122,21 @@ network:
   ethernets:
     ens18: {}
     ens19: {}
-    ens20: {mtu: 9000}
-    ens21: {mtu: 9000}
   bonds:
-    bond0:                       # CloudStack traffic (nic1+nic2)
+    bond0:
       interfaces: [ens18, ens19]
       parameters: {mode: active-backup, primary: ens18, mii-monitor-interval: 100}
-    bond1:                       # Ceph/storage traffic (nic3+nic4)
-      interfaces: [ens20, ens21]
-      mtu: 9000
-      parameters: {mode: active-backup, primary: ens20, mii-monitor-interval: 100}
   vlans:
     bond0.10: {id: 10, link: bond0}
-    bond1.30: {id: 30, link: bond1, mtu: 9000, addresses: [192.168.104.60/24]}
-    bond1.40: {id: 40, link: bond1, mtu: 9000, addresses: [192.168.105.60/24]}
-    bond1.50: {id: 50, link: bond1, mtu: 9000, addresses: [192.168.106.60/24]}
   bridges:
-    cloudbr0:                    # management
+    cloudbr0:                    # management + Ceph + NFS + DB (IP lives here)
       interfaces: [bond0.10]
       addresses: [192.168.102.60/24]
       routes:
         - {to: default, via: 192.168.102.1}
       nameservers: {addresses: [192.168.102.1, 8.8.8.8]}
       parameters: {stp: false, forward-delay: 0}
-    cloudbr1:                    # public + guest trunk
+    cloudbr1:                    # public + guest trunk (CloudStack adds VLAN sub-interfaces)
       interfaces: [bond0]
       parameters: {stp: false, forward-delay: 0}
 ```
@@ -189,8 +144,9 @@ network:
 chmod 600 /etc/netplan/*.yaml
 netplan try
 ip -br a
-ping -c2 -M do -s 8972 192.168.104.61      # jumbo test, after all nodes are configured
+ping -c2 192.168.102.61 ; ping -c2 192.168.102.62
 ```
+If VLAN 10 is the *untagged/native* VLAN on your switch port (no tag for 192.168.102.0/24), tell me and I will give a variant without `bond0.10`.
 
 ### 2.3 Kernel tuning, no swap
 ```bash
@@ -294,7 +250,7 @@ ip a show cloudbr0 | grep 192.168.102.51
 ## 4. Temporary NFS on csnode1 (primary + secondary for Phase 1)
 
 ```bash
-# csnode1 only — scsi3 is normally /dev/sdd; CHECK with lsblk. NEVER touch the 300G sdb/sdc (future OSDs).
+# csnode1 only. scsi3 is normally /dev/sdd; CHECK with lsblk. NEVER touch the 300G sdb/sdc (future OSDs).
 lsblk
 mkfs.ext4 /dev/sdd
 mkdir -p /export
@@ -350,7 +306,7 @@ vrrp_instance VI_MGMT {
     track_script { chk_cs }
 }
 ```
-`systemctl restart keepalived`. While CloudStack is not up yet, the check fails; comment out `track_script { chk_cs }` for now and enable it after 5.4.
+`systemctl restart keepalived`. While CloudStack is not up yet the check fails: comment out `track_script { chk_cs }` for now and enable it after 5.4.
 
 ### 5.3 Initialise database and start management
 csnode1:
@@ -362,19 +318,20 @@ scp /etc/cloudstack/management/key root@csnode3:/etc/cloudstack/management/key
 cloudstack-setup-management
 tail -f /var/log/cloudstack/management/management-server.log
 ```
-(For scp, temporarily allow root SSH password or use `ssh-copy-id`.)
+(For scp, temporarily allow root SSH password login or use `ssh-copy-id`.)
 csnode2 / csnode3 (no `--deploy-as`):
 ```bash
 cloudstack-setup-databases cloud:CloudDBpass@192.168.102.51 -i 192.168.102.61     # .62 on node3
 cloudstack-setup-management
 ```
-Enable at boot: `systemctl enable cloudstack-management` on all.
+`systemctl enable cloudstack-management` on all.
 
 ### 5.4 First login and global settings
 `http://192.168.102.50:8080/client` — `admin` / `password` (change now). Enable the `chk_cs` track script in keepalived and restart it.
 Global Settings:
 - `host` = `192.168.102.50`
 - `secstorage.allowed.internal.sites` = `192.168.102.0/24`
+
 Restart `cloudstack-management` on all three after changing `host`.
 
 ### 5.5 System VM template into temporary secondary storage
@@ -420,31 +377,29 @@ Infrastructure → Zones → Add Zone → **Advanced**.
 4. **Pod:** `pod1`, gateway `192.168.102.1`, netmask `255.255.255.0`, system IPs `192.168.102.200–239`.
 5. **Guest VLAN range:** `1000–1999`.
 6. **Cluster:** `cluster1`, KVM.
-7. **Host:** csnode1 `192.168.102.60`, user `root` (temporary root SSH password access). Add csnode2/.61 and csnode3/.62 afterwards (Infrastructure → Hosts → Add Host).
+7. **Host:** csnode1 `192.168.102.60`, user `root` (temporary root SSH password). Then add csnode2 `.61` and csnode3 `.62` (Infrastructure → Hosts → Add Host).
 8. **Primary storage (temporary):** name `tmp-nfs-primary`, scope Zone, protocol **NFS**, server `192.168.102.60`, path `/export/primary`.
 9. **Secondary storage (temporary):** NFS, `192.168.102.60`, `/export/secondary`.
-10. Launch and enable the zone. Wait for the SSVM and CPVM to reach **Running / Up** (Infrastructure → System VMs).
+10. Launch and enable the zone. Wait for SSVM and CPVM to reach **Running / Up** (Infrastructure → System VMs).
 
 ### 7.1 Phase 1 acceptance checks
-- All 3 hosts **Up** and all 3 management servers listed.
+- All 3 hosts **Up**, all 3 management servers listed.
 - Register an Ubuntu cloud-image template; deploy a test instance on a guest network (VR must start).
-- Failover: stop keepalived on the VIP owner → `.50` moves, UI back in < 10 s, agents reconnect. Stop MariaDB on the node that holds `.51` → VIP moves, CloudStack keeps working.
+- Stop keepalived on the VIP owner → `.50` moves, UI back in < 10 s, agents reconnect. Stop MariaDB on the `.51` owner → VIP moves, CloudStack continues.
 - Reboot one node → `wsrep_cluster_size` back to 3, host back **Up**.
 
-**Phase 1 is complete here. Take Proxmox snapshots of the 3 VMs before Phase 2.**
+**Phase 1 ends here. Take Proxmox snapshots of the 3 VMs before Phase 2.**
 
 ---
 
 # PHASE 2 — Ceph, then move CloudStack to Ceph
 
-## 8. Install Ceph (cephadm)
+## 8. Install Ceph (cephadm) — same IPs, same network
 
 ### 8.1 Prerequisites (all 3 nodes)
 ```bash
 apt -y install podman
 lsblk            # sdb and sdc (300G) must be raw: no partitions, no filesystem
-ping -c2 -M do -s 8972 192.168.104.61     # jumbo frames on Ceph public
-ping -c2 -M do -s 8972 192.168.106.61     # jumbo frames on Ceph cluster
 chronyc tracking
 ```
 Root SSH: `sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config && systemctl restart ssh`; `ssh-keygen -t ed25519 -N '' -f /root/.ssh/id_ed25519` on csnode1.
@@ -457,31 +412,32 @@ cephadm install ceph-common
 ```
 
 ### 8.3 Bootstrap (csnode1)
+No separate cluster network: Ceph public and cluster traffic both use 192.168.102.0/24.
 ```bash
 cephadm bootstrap \
-  --mon-ip 192.168.104.60 \
-  --cluster-network 192.168.106.0/24 \
+  --mon-ip 192.168.102.60 \
   --initial-dashboard-user admin \
   --initial-dashboard-password 'ChangeMe#2026' \
   --dashboard-password-noupdate
 ```
+Dashboard: `https://192.168.102.60:8443`.
 
 ### 8.4 Add hosts, MON/MGR, OSDs
 ```bash
 ssh-copy-id -f -i /etc/ceph/ceph.pub root@csnode2
 ssh-copy-id -f -i /etc/ceph/ceph.pub root@csnode3
-ceph orch host add csnode2 192.168.104.61 --labels _admin
-ceph orch host add csnode3 192.168.104.62 --labels _admin
-ceph config set mon public_network 192.168.104.0/24
+ceph orch host add csnode2 192.168.102.61 --labels _admin
+ceph orch host add csnode3 192.168.102.62 --labels _admin
+ceph config set mon public_network 192.168.102.0/24
 ceph orch apply mon --placement="3 csnode1 csnode2 csnode3"
 ceph orch apply mgr --placement="3 csnode1 csnode2 csnode3"
 
-ceph orch device ls            # sdb/sdc Available = Yes (sdd on csnode1 is NFS: it must NOT be listed as available)
+ceph orch device ls            # sdb/sdc Available = Yes (csnode1 sdd is mounted NFS: must not be available)
 ceph orch apply osd --all-available-devices
 ceph -s                        # 3 mon, 3 mgr, 6 osd, HEALTH_OK
 ceph osd tree
 ```
-Make sure only sdb/sdc become OSDs. If Ceph tries sdd (mounted, so it should be skipped), use an explicit OSD spec instead of `--all-available-devices`. A leftover disk can be wiped with `ceph orch device zap csnodeN /dev/sdX --force`.
+Only sdb/sdc must become OSDs. If Ceph tries sdd, use an explicit OSD spec instead of `--all-available-devices`. Wipe a leftover disk with `ceph orch device zap csnodeN /dev/sdX --force`.
 
 ### 8.5 RBD pool and CloudStack user
 ```bash
@@ -497,10 +453,11 @@ ceph auth get-key client.cloudstack ; echo        # save the key
 Verify KVM hosts support RBD: `qemu-img --help | grep -i rbd`.
 
 ### 8.6 CephFS + NFS-Ganesha (secondary storage, VIP 192.168.102.55)
+The temporary kernel NFS on csnode1 already uses port 2049 on all addresses of csnode1. To avoid a port clash while you still migrate data, run Ganesha (and its ingress) on **csnode2 and csnode3 only**:
 ```bash
 ceph fs volume create cephfs
 ceph orch ls                                      # wait for mds
-ceph nfs cluster create cs-nfs "3 csnode1 csnode2 csnode3" --ingress --virtual_ip 192.168.102.55/24
+ceph nfs cluster create cs-nfs "2 csnode2 csnode3" --ingress --virtual_ip 192.168.102.55/24
 ceph nfs export create cephfs --cluster-id cs-nfs --pseudo-path /secondary --fsname cephfs --path /
 ceph nfs export get cs-nfs /secondary             # squash should be none (root allowed)
 mkdir -p /mnt/t && mount -t nfs 192.168.102.55:/secondary /mnt/t && touch /mnt/t/x && rm /mnt/t/x && umount /mnt/t
@@ -509,12 +466,12 @@ mkdir -p /mnt/t && mount -t nfs 192.168.102.55:/secondary /mnt/t && touch /mnt/t
 ## 9. Move CloudStack to Ceph
 
 ### 9.1 Primary storage: add Ceph RBD
-Infrastructure → Primary Storage → Add: scope Zone, protocol **RBD**, name `ceph-rbd`, RADOS monitor `192.168.104.60`, pool `cloudstack`, user `cloudstack`, secret = key from 8.5. Confirm state **Up** and `rbd ls -p cloudstack` works.
+Infrastructure → Primary Storage → Add: scope Zone, protocol **RBD**, name `ceph-rbd`, RADOS monitor `192.168.102.60`, pool `cloudstack`, user `cloudstack`, secret = key from 8.5. Confirm state **Up** and `rbd ls -p cloudstack` works.
 
 ### 9.2 Move workloads off the temporary NFS primary
-1. Test: deploy a new instance with a compute/disk offering that targets `ceph-rbd` (use storage tags if you want to force it, or put `tmp-nfs-primary` into maintenance later).
+1. Test: deploy a new instance on `ceph-rbd` (use storage tags to force it, or put `tmp-nfs-primary` into maintenance later).
 2. Existing user VMs: stop, then Storage → Volumes → **Migrate volume** to `ceph-rbd` (or redeploy from template if they are test VMs).
-3. System VMs (SSVM/CPVM/VRs): put `tmp-nfs-primary` into **Maintenance**; destroy the SSVM and CPVM, and restart/recreate network VRs (Restart network with cleanup). They are recreated on `ceph-rbd`.
+3. System VMs: put `tmp-nfs-primary` into **Maintenance**; destroy the SSVM and CPVM, and restart/recreate network VRs (Restart network with cleanup). They are recreated on `ceph-rbd`.
 4. When nothing remains on `tmp-nfs-primary`, delete it.
 
 ### 9.3 Secondary storage: move to Ganesha
@@ -522,12 +479,11 @@ Infrastructure → Primary Storage → Add: scope Zone, protocol **RBD**, name `
 2. Migrate data from the old store to the new one (UI: Secondary storage → Migrate data, or API `migrateSecondaryStorageData` with `srcpool=<old store id>` and `destpools=<new store id>`).
 3. Set the old store read-only until migration completes, then delete it. Confirm templates/ISOs/snapshots show on the new store; re-seed the system VM template into `/secondary` if the SSVM cannot start.
 
-### 9.3b Cleanup of csnode1 temporary NFS
-After all data is on Ceph:
+### 9.4 Remove the temporary NFS on csnode1
 ```bash
 systemctl disable --now nfs-server          # csnode1
 sed -i '/\/export/d' /etc/exports ; exportfs -ra
-# unmount /export and remove the scsi3 disk from the VM later in Proxmox
+# unmount /export, remove its fstab line, and detach scsi3 later in Proxmox
 ```
 
 ## 10. Final acceptance tests
@@ -539,7 +495,6 @@ sed -i '/\/export/d' /etc/exports ; exportfs -ra
 | Ceph 1 node down | power off csnode3 | HEALTH_WARN, I/O continues |
 | 2 nodes down | power off 2 | Galera + MON quorum lost, I/O stops (expected) |
 | Bond failover | `ip link set ens18 down` | traffic continues on ens19 |
-| Jumbo | `ping -M do -s 8972 192.168.104.61` | replies |
 | VM on RBD | deploy VM, `rbd ls -p cloudstack` | image present |
 
 Rolling maintenance (one node at a time): Prepare host for maintenance (CloudStack) → `ceph osd set noout` → patch/reboot → wait for Galera `Synced` + `HEALTH_OK` → `ceph osd unset noout` → next node.
@@ -548,16 +503,16 @@ Rolling maintenance (one node at a time): Prepare host for maintenance (CloudSta
 
 - **Agent disconnected:** `journalctl -u cloudstack-agent -f`; `host=` must be the VIP; TCP 8250 and libvirt 16509 reachable.
 - **SSVM no secondary storage:** SSVM must reach the NFS server (`.60` in Phase 1, `.55` in Phase 2); mount it manually from a host first.
-- **No VM network in nested setup:** NIC `firewall=0`, bridge `bridge-vids 2-4094`, switch trunks carry the VLANs.
+- **No VM network in nested setup:** NIC `firewall=0`, bridge `bridge-vids 2-4094`, switch trunks carry VLANs 10, 20, 1000-1999.
 - **VRRP flapping:** no MAC filter, same `virtual_router_id`/password, correct unicast peers.
 - **Ceph clock skew:** `chronyc tracking`.
-- **Galera node won't join:** only one node bootstrapped; ports 3306/4567/4568/4444 open; after full outage run `galera_new_cluster` on the node with `safe_to_bootstrap: 1`.
-- **RBD primary add fails:** check key caps, monitor reachable over `bond1.30`, pool name, `qemu-img` rbd support.
+- **Galera node won't join:** only one node bootstrapped; ports 3306/4567/4568/4444 open; after a full outage run `galera_new_cluster` on the node with `safe_to_bootstrap: 1`.
+- **RBD primary add fails:** check key caps, monitor `192.168.102.60` reachable from the host, pool name, `qemu-img` rbd support.
 - **Management servers disagree:** `/etc/cloudstack/management/key` must be identical on all 3.
-- **Nested VM slow/not starting:** CPU `host`, `kvm-ok`, no ballooning.
+- **Slow Ceph while VMs run:** everything shares one bond; this is the expected trade-off of the single-network design.
 - **OSD picks wrong disk:** use an explicit OSD spec for sdb/sdc only.
 
-## 12. Summary of the order
+## 12. Order summary
 
-Phase 1: Proxmox bridges + VMs → OS + bonds/VLANs → Galera + DB VIP → temporary NFS → CloudStack mgmt ×3 + mgmt VIP → KVM agent prep → zone with NFS storage → tests (snapshot VMs).
-Phase 2: Ceph install → RBD pool + CephFS/NFS → add RBD primary → move VMs/system VMs → move secondary storage → remove temporary NFS → final tests.
+Phase 1: Proxmox bridges + VMs (2 NICs) → OS + bond0/VLAN10/bridges → Galera + DB VIP → temporary NFS → CloudStack mgmt ×3 + mgmt VIP → KVM agent prep → zone on NFS → tests (snapshot VMs).
+Phase 2: Ceph install on same IPs → RBD pool + CephFS/NFS (on node2/3) → add RBD primary → move VMs/system VMs → move secondary storage → remove temporary NFS → final tests.
